@@ -30,6 +30,28 @@
   - [2. Запускаем producer](#python_vm_producer)
   - [3. Запускаем consumer](#python_vm_consumer)
 
+### [PART II: Разворачиваем NiFi, интегрируем с managed Kafka-кластером](#nifi)
+
+- [II.1. Общее описание и предварительный план](#nifi_plan)
+- [II.2. truststore.jks для NiFi](#nifi_truststore)
+- [II.3. compose.yaml](#nifi_compose_home)
+- [II.4. Запускаемся на домашней машине](#nifi_compose_home_up)
+- [II.5. Controller Services: StandardRestrictedSSLContextService](#nifi_StandardRestrictedSSLContextService)
+- [II.6. Controller Services: ConfluentSchemaRegistry](#nifi_ConfluentSchemaRegistry)
+- [II.7. Controller Services: AvroReader + ConfluentEncodedSchemaReferenceReader](#nifi_AvroReader)
+- [II.8. Controller Services: JsonRecordSetWriter](#nifi_JsonRecordSetWriter)
+- [II.9. Processor: ConsumeKafka + Controller Services: Kafka3ConnectionService](#nifi_ConsumeKafka)
+- [II.10. Processor: PutFile + relationships](#nifi_PutFile)
+- [II.11. Запускаемся](#nifi_run)
+- [II.12. Перезаливаем схемы в Registry (jq slurpfile vs. rawfile)](#nifi_jq)
+- [II.13. Перезапускаем ConsumeKafka](#nifi_success)
+- [II.14. Processor: UpdateAttribute](#nifi_UpdateAttribute)
+- [II.15. Запускаемся опять (JSONL)](#nifi_jsonl)
+- [II.16. ConsumeKafka: AvroReader для Ключа: Output Strategy Wrapper, Key Format Record, etc.](#nifi_key)
+- [II.17. Итого](#nifi_summary)
+
+---
+
 ## <a name="paas_managed_kafka">PART I: Создаём кластер Kafka через PaaS "Managed Service for Kafka"</a>
 
 Идём по пунктам согласно инструкции [Как начать работать с Managed Service for Apache Kafka](https://yandex.cloud/ru/docs/managed-kafka/quickstart).
@@ -92,7 +114,8 @@
 #### 4. Для внешнего доступа к будущему кластеру ставим пометку в затылке на следующий этап
 
 ```
-Чтобы подключиться к кластеру из интернета, включите публичный доступ к кластеру при его создании.
+Чтобы подключиться к кластеру из интернета,
+включите публичный доступ к кластеру при его создании.
 ```
 
 #### <a name="vm">5. Чтобы подключиться изнутри Yandex Cloud, создаём виртуальную машину на основе Linux в той же сети, что и кластер.</a>
@@ -531,6 +554,8 @@ CIDR блоки — 0.0.0.0/0.
 
 #### <a name="schema_registry_rest">5. Создаём Avro-схемы и отправляем/смотрим их по REST API</a>
 
+**NB: во второй части проекта мы это немножко переделаем, см. часть про NiFi**
+
 Сначала ставим `curl` и `jq` на VM
 
 ```
@@ -843,3 +868,785 @@ Message delivered to demo-topic [0]
 ```
 
 **Всё прекрасно.**
+
+
+## <a name="nifi">PART II: Разворачиваем NiFi, интегрируем с managed Kafka-кластером</a>
+
+### <a name="nifi_plan">II.1. Общее описание и предварительный план</a>
+
+`NiFi` в виде `PaaS` у яндекс-облака нет. Разворачиваем сами.
+
+Думаю, что нет разницы в данном случае (раз мы настроили публичный доступ к Кафка-кластеру в облаке), развернём мы NiFi на VM в облаке или на домашней машине.
+
+**Из особенностей ожидаем:**
+
+- SSL-транспорт к узлам Кафки и Schema Registry
+- работа с топиком, который связан с avro-схемой в Schema Rgistry
+
+Читать будем топик `demo-topic`, уже настроенный выше, а писать будем в файл, для упрощения демонстрационного проекта.
+
+Разворачивать `NiFi` будем через `docker compose`, далее будем средствами самого `NiFi` обеспечивать SSL, работу через схему и т.п.
+
+`NiFi` будем ставить версии `2.8.0`.
+
+**Предварительный** план:
+
+**NB: читаем дальше поток пунктов, потому что ПЕРВОНАЧАЛЬНЫЙ ПЛАН ДАЛЕЕ В ЗНАЧИТЕЛЬНОЙ СТЕПЕНИ МОДИФИЦИРУЕТСЯ.**
+
+- делаем `truststore.jks` на основе сертификата `YandexInternalRootCA.crt`, чтобы пробросить его в контейнер `volume`-ом
+- разворачиваем контейнер с `NiFi` (`apache/nifi:2.8.0`)
+- далее всё "визуально" в NiFi:
+  - настраиваем сервис `StandardRestrictedSSLContextService`
+  - настраиваем сервис `ConfluentSchemaRegistry` (выбрать настроенный выше сервис в качестве `SSL Context Service`)
+  - ConsumeKafka (выбрать настроенный выше сервис в качестве `SSL Context Service`)
+    - Record Reader: `AvroReader` (использовать созданный выше `ConfluentSchemaRegistry` и указать `Strategy: Confluent Content-Encoded`)
+  - что-то для записи в файл, сервис `JsonRecordSetWriter` и процессор `PutFile`
+
+**Разворачивать будем на локальной машине. Думаю, если оно заработает с домашней машины с кластером в облаке - то изнутри облака заработает тем более (минус проблемы внешнего доступа ко кластеру, плюс тонкость с пробросом UI наружу, несущественно).**
+
+### <a name="nifi_truststore">II.2. truststore.jks для NiFi</a>
+
+И на домашней машине, и на облачной, путь к сертификату одинаковый:
+
+```bash
+...$ keytool -importcert -alias yandex-ca \
+-file /usr/local/share/ca-certificates/Yandex/YandexInternalRootCA.crt \
+-keystore ./truststore.jks -storepass *** -noprompt
+Certificate was added to keystore
+
+```
+
+Пароль вносим в `.env`-файл на ключ `NIFI_TRUSTSTORE_PWD`.
+
+### <a name="nifi_compose_home">II.3. compose.yaml</a>
+
+**Итогово - см. `./compose.yaml`**
+
+, а для старту там примерно такое:
+
+```yaml
+services:
+  nifi:
+    image: apache/nifi:2.8.0
+    ports:
+      - "8443:8443"
+    environment:
+      - NIFI_WEB_HTTPS_PORT=8443
+      - SINGLE_USER_CREDENTIALS_USERNAME=${NIFI_UI_UNAME}
+      - SINGLE_USER_CREDENTIALS_PASSWORD=${NIFI_UI_UPWD}
+    volumes:
+      - ./truststore.jks:/opt/nifi/nifi-current/conf/truststore.jks:ro
+      - ./nifi_data:/opt/nifi/nifi-current/data
+
+```
+
+`NIFI_UI_UNAME` и `NIFI_UI_UPWD` вносим в `.env`-файл.
+
+### <a name="nifi_compose_home_up">II.4. Запускаемся на домашней машине</a>
+
+```bash
+tesla@tesla:...$ sudo docker compose --env-file .env.example up -d
+...
+
+tesla@tesla:...$ sudo docker logs ya_kafka_project7-nifi-1
+...
+NIFI_WEB_PROXY_HOST was not set but NiFi is configured to run in a secure mode. The NiFi UI may be inaccessible if using port mapping or connecting through a proxy.
+...
+ERROR: Password must be at least 12 characters
+...
+```
+
+- Останавливаем,
+- удлинняем пароль для UI в env-файле,
+- задаём имя контейнеру (забыли) `container_name: nifi`,
+- выставляем `- NIFI_WEB_PROXY_HOST=localhost:8443,127.0.0.1:8443,${NIFI_ALLOW_HOST}`
+- в `env`-файл прописал `NIFI_ALLOW_HOST=192.168.100.225:8443` (домашняя хостовая машина)
+- запускаемся:
+
+```bash
+tesla@tesla:...$ sudo docker compose --env-file .env.example down -v
+[+] down 2/2
+ ✔ Container ya_kafka_project7-nifi-1 Removed    1.5s
+ ✔ Network ya_kafka_project7_default  Removed    0.2s
+
+tesla@tesla:...$ sudo docker compose --env-file .env.example up -d
+
+[+] up 2/2
+ ✔ Network ya_kafka_project7_default Created    0.0s
+ ✔ Container nifi                    Created    0.1s
+
+tesla@tesla:...$ sudo docker ps -a
+... Up 8 seconds ... 0.0.0.0:8443->8443/tcp, [::]:8443->8443/tcp   nifi
+
+tesla@tesla:...$ sudo docker logs nifi
+... всё норм, сплошные INFO
+```
+
+Идём в веб-интерфейс на `https://192.168.100.225:8443/nifi/#/login`
+
+![nifi_home_login](./screenshots/nifi_home_login.png)
+
+Вводим переденные в контейнер креденшлы, попадаем в NiFi, **ура**
+
+![nifi_home_tabularasa](./screenshots/nifi_home_tabularasa.png)
+
+### <a name="nifi_StandardRestrictedSSLContextService">II.5. Controller Services: StandardRestrictedSSLContextService</a>
+
+Добавляем сервис в canvas: правой кнопкой мыши на канвасе, в контекстном меню позиция "Controller Services", далее вводим нахвание в поиск:
+
+![StandardRestrictedSSLContextService_add](./screenshots/StandardRestrictedSSLContextService_add.png)
+
+Жмём "Add" и редактируем.
+
+![StandardRestrictedSSLContextService_edit](./screenshots/StandardRestrictedSSLContextService_edit.png)
+
+Заполняем поля:
+
+- `Truststore Filename`: `/opt/nifi/nifi-current/conf/truststore.jks` (как прописали в Docker Compose).
+- `Truststore Password`: который придумали при создании truststore и прописали в env.
+- `Truststore Type`: `JKS`.
+
+Жмём "Apply", потом "Enable".
+
+ОНО не отображается на рабочем поле визуально, и "это нормально": Controller Services - это "невидимые" службы поддержки. Они не отображаются на рабочем поле (Canvas) в виде прямоугольничкой, как обычные процессоры.
+
+Мы увидим этот сервис на следующем шаге в настройках `ConfluentSchemaRegistry`.
+
+### <a name="nifi_ConfluentSchemaRegistry">II.6. Controller Services: ConfluentSchemaRegistry</a>
+
+Далее там же в `Controller Services` (в нас уже есть список из одного сервиса) плюсиком добавляем сервис `ConfluentSchemaRegistry`.
+
+![ConfluentSchemaRegistry_add](./screenshots/ConfluentSchemaRegistry_add.png)
+
+Жмём "Add" и редактируем.
+
+![ConfluentSchemaRegistry_edit](./screenshots/ConfluentSchemaRegistry_edit.png)
+
+Заполняем поля:
+
+- `SSL Context Service`: выбираем созданный нами на предыдущем шаге сервис класса `StandardRestrictedSSLContextService`
+- `Schema Registry URL`: вводим адрес нашего брокера в облаке (он есть у нас в `env`-файле в переменной `MY_REGISTRY_URL`, например)
+- `Authentication Type`: `BASIC`
+- `Username`, `Password` - креденшлы консьюмера (мы выше уже читали схемы с использованием его его креденшлов, когда настраивали кафка-кластер, и вносили их в env-файл в переменные `MY_UNAME_CONSUMER` и `MY_UPASS_CONSUMER`)
+
+Жмём "Apply", потом "Enable".
+
+Теперь у нас уже два сервиса в `Controller Services`:
+
+![Controller_Services_2items](./screenshots/Controller_Services_2items.png)
+
+### <a name="nifi_AvroReader">II.7. Controller Services: AvroReader + ConfluentEncodedSchemaReferenceReader</a>
+
+![AvroReader_edit_1](./screenshots/AvroReader_edit_1.png)
+
+![AvroReader_edit_2](./screenshots/AvroReader_edit_2.png)
+
+![AvroReader_edit_3](./screenshots/AvroReader_edit_3.png)
+
+![AvroReader_edit_4](./screenshots/AvroReader_edit_4.png)
+
+Что мы сделали в итоге:
+
+- в поле `Schema Access Strategy` сервиса `AvroReader` выбрали `Schema Reference Reader`
+- тут же создали ещё один сервис: `ConfluentEncodedSchemaReferenceReader` (у него нет свойств, он просто отрежет 5-байтный префикс Confluent и передаст его дальше (в то, что указано в поле `Schema Registry`, в нашем случае `ConfluentSchemaRegistry`))
+- прописали его в поле `Schema Reference Reader` сервиса `AvroReader`
+- в поле `Schema Registry` сервиса `AvroReader` выбрали созданный ранее `ConfluentSchemaRegistry` (вот он получит id схемы у `ConfluentEncodedSchemaReferenceReader` (4 байта после 0x00) и по этому id получит схему)
+- "за-Enable-или" все новые сервисы последовательно (сначала)
+
+Теперь у нас во списке сервисов уже 4 позиции:
+
+![Controller_Services_4items](./screenshots/Controller_Services_4items.png)
+
+### <a name="nifi_JsonRecordSetWriter">II.8. Controller Services: JsonRecordSetWriter</a>
+
+- `Schema Access Strategy`: `Inherit Record Schema`
+- `Output Grouping`: `One Line Per Object`
+
+Остальные поля не трогал.
+
+![Controller_Services_5items](./screenshots/Controller_Services_5items.png)
+
+### <a name="nifi_ConsumeKafka">II.9. Processor: ConsumeKafka + Controller Services: Kafka3ConnectionService</a>
+
+Ну наконец-то...
+
+Процессор `ConsumeKafkaRecord_3_0` мы не нашли, но нашли `ConsumeKafka`. В нём надо настроить `Processing Strategy: Record`, и он будет работать "record-ориентированно".
+
+![ConsumeKafka_add](./screenshots/ConsumeKafka_add.png)
+
+Выставляем ему свойства (правая кнопка мыши на его области в кавас, там позиция "Configure", там закладка "Properties"):
+
+- `Processing Strategy`: `Record`
+- `Record Reader`: выбираем созданный нами сервис `AvroReader`
+- `Record Writer`: выбираем созданный нами сервис `JsonRecordSetWriter`
+- `Group ID`: `nifi-consumer-group-1` (любое придумываем, вопрос только в том, чтобы не пересечься по оффсету с уже использованными, мы использовали уже имя `avro-consumer` в python-воркере, тут пускай будет `nifi-consumer-group-1`)
+- `Auto Offset Reset`: `earliest`
+- `Topics`: `demo-topic`
+
+- `Kafka Connection Service` -> Create New Service -> `Kafka3ConnectionService`
+  - `Bootstrap Servers`: `rc1a-87h612845mnjh8l3.mdb.yandexcloud.net:9091` (мы уже успешно работали с ним выше через `kafkacat` с домашней машины)
+  - `Security Protocol`: `SASL_SSL`
+  - `SASL Mechanism`: `SCRAM-SHA-512`
+  - `SASL Username`, `SASL Password`: креденшлы консьюмера (мы выше уже читали схемы с использованием его его креденшлов, когда настраивали кафка-кластер, и вносили их в env-файл в переменные `MY_UNAME_CONSUMER` и `MY_UPASS_CONSUMER`)
+  - `SSL Context Service`: выбираем созданный нами ранее `StandardRestrictedSSLContextService`
+
+![Kafka3ConnectionService](./screenshots/Kafka3ConnectionService.png)
+
+![Controller_Services_6items](./screenshots/Controller_Services_6items.png)
+
+![ConsumeKafka_edit](./screenshots/ConsumeKafka_edit.png)
+
+![ConsumeKafka_invalid](./screenshots/ConsumeKafka_invalid.png)
+
+Процессор готов, но он `invalid`, так как не связан с output-процессором.
+
+### <a name="nifi_PutFile">II.10. Processor: PutFile + relationships</a>
+
+- `Directory`: `/opt/nifi/nifi-current/data/output` (потому что `/opt/nifi/nifi-current/data` мы подключаем к контейнеру `volume`-ом)
+
+И тянем связь `Record` от процессора `ConsumeKafka` к процессору `PutFile`:
+
+при создании связи:
+
+![rel_create](./screenshots/rel_create.png)
+
+Затем идём в редактирование связей в процессоре `ConsumeKafka`:
+
+![rel_edit_ConsumeKafka](./screenshots/rel_edit_ConsumeKafka.png)
+
+`Terminate` для связи `parse failure`. (Это значит: когда NiFi не сможет прочитать сообщение по схеме Avro, он его просто удалит, а не заблокирует процессор).
+
+Затем идём в редактирование связей в процессоре `PutFile`:
+
+![rel_edit_PutFile](./screenshots/rel_edit_PutFile.png)
+
+`Terminate` для обеих связей: `success` (файл успешно записан) и `failure` (ошибка записи, например, нет прав на папку).
+
+### <a name="nifi_run">II.11. Запускаемся</a>
+
+**NB: не забываем запустить Kafka-кластер в облаке (если мы его останавливали для экономии баланса).**
+
+Теперь (если всё прошло хорошо) на процессорах нет восклицательных значков жёлтых и красных, есть только красные квадраты :) (`Stopped`)
+
+![nifi_ready](./screenshots/nifi_ready.png)
+
+Последовательно запускаем `ConsumeKafka` и `PutFile` (контекстное меню (правая кнопка мыши) на Процессоре, позиция `Start`).
+
+Вот и первая ошибка. Я думаю потому, что Кафка-кластер-то я и задыл запустить :)
+
+![err1](./screenshots/err1.png)
+
+Запускаю кластер в облаке, стартую Процессоры NiFi.
+
+Всё зелёненькое, но пустота.
+
+![flow_green](./screenshots/flow_green.png)
+
+А пустота там потому, думаю я, что мы выставили топику `политику` такую, что он удаляет сообщения по древности "4 часа".
+
+Ну что ж: вспоминаем, что мы там понаделали выше. Идём в вирт. машину нашу в облаке и запрускаем producer.py:
+
+```bash
+yakafka@yakafka:~$ source ./.venv/bin/activate
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [1]
+Message delivered to demo-topic [0]
+(.venv) yakafka@yakafka:~$
+```
+
+И... В каком-то смысле всё прекрасно: пайплайн как таковой почти работает :)
+
+![err2](./screenshots/err2.png)
+
+```
+16:34:52 UTC
+ERROR
+ConsumeKafka[id=e7770490-019c-1000-659d-21b8260ebfd7]
+Failed to consume Kafka Records: java.lang.RuntimeException:
+Failed to process Kafka message
+- Caused by: org.apache.avro.AvroRuntimeException:
+Not a named type:
+[{"type":"record","name":"my_value","fields":[{"name":"name","type":"string"},{"name":"city","type":"string"},{"name":"age","type":"int"}]}]
+```
+
+**Что думает моя любимая ЛЛМ по этому поводу**: что у нас схема отдаётся как массив, а не объект, и AvroReader негодует.
+
+```
+Когда там стоят скобки [...], Avro считает это типом Union,
+что часто вызывает ошибку "Not a named type".
+...
+Некоторые инструменты при загрузке схемы в Registry
+автоматически обёртывают её в массив.
+Avro-библиотека в NiFi очень строгая:
+когда она видит [ в начале, она ищет имя типа внутри,
+но не находит его там, где ожидает.
+```
+
+Что мы видим у нас:
+
+Смотрим на пункты в нашем ридми выше, в разделе [I.8.5. Создаём Avro-схемы и отправляем/смотрим их по REST API](#schema_registry_rest):
+
+Отправляем мы схему как объект, не как массив, смотрим:
+
+- "3. Создаём файл `schema-value.json`"
+- "4. `POST /subjects/(subject)/versions` `demo-topic-value`"
+
+**Но получаем действительно обёрнутой в массив, смотрим:**
+
+- "5. Получаем идентификаторы схем формата данных для ключа и значения."
+
+```
+  {
+    "id": 2,
+    "schema": "[{\"fields\":[{\"name\":\"name\",\"type\":\"string\"},{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"age\",\"type\":\"int\"}],\"name\":\"my_value\",\"type\":\"record\"}]",
+    "schemaType": "AVRO",
+    "subject": "demo-topic-value",
+    "version": 1
+  }
+```
+
+**Что не так?**
+
+Не так - аргумент `--slurpfile` при вызове `jq`.
+
+Надо заменить его на `--rawfile`.
+
+```
+jq -n --rawfile schema_text schema-value.json \
+'{
+   "schemaType": "AVRO",
+   "schema": $schema_text
+}' | curl ...
+```
+
+Ну что ж... зальём новые версии схем.
+
+`NiFi` (`ConsumeKafka`) подтянет последние версии после перезапуска.
+
+### <a name="nifi_jq">II.12. Перезаливаем схемы в Registry (jq slurpfile vs. rawfile)</a>
+
+Идём в нашу VM в облаке.
+
+Файлы со схемами у нас уже созданы.
+
+```bash
+(.venv) yakafka@yakafka:~$ ls -lah
+...
+-rw-rw-r-- 1 yakafka yakafka  172 Mar 11 20:41 schema-key.json
+-rw-rw-r-- 1 yakafka yakafka  234 Mar 11 20:46 schema-value.json
+...
+(.venv) yakafka@yakafka:~$ 
+```
+
+Отправляем новые схемы.
+
+**Key:**
+
+```bash
+(.venv) yakafka@yakafka:~$ jq -n --rawfile schema_text schema-key.json \
+'{
+   "schemaType": "AVRO",
+   "schema": $schema_text
+}' \
+| curl \
+      --request POST \
+      --url 'https://rc1a-87h612845mnjh8l3.mdb.yandexcloud.net:443/subjects/demo-topic-key/versions' \
+      --user producer:*** \
+      --header 'Content-Type: application/vnd.schemaregistry.v1+json' \
+      --cacert /usr/local/share/ca-certificates/Yandex/YandexInternalRootCA.crt \
+      --data "@-"
+{"id":3}
+```
+
+`{"id":3}`: **Ура**.
+
+**Value:**
+
+```bash
+(.venv) yakafka@yakafka:~$ jq -n --rawfile schema_text schema-value.json \
+'{
+   "schemaType": "AVRO",
+   "schema": $schema_text
+}' \
+| curl \
+      --request POST \
+      --url 'https://rc1a-87h612845mnjh8l3.mdb.yandexcloud.net:443/subjects/demo-topic-value/versions' \
+      --user producer:*** \
+      --header 'Content-Type: application/vnd.schemaregistry.v1+json' \
+      --cacert /usr/local/share/ca-certificates/Yandex/YandexInternalRootCA.crt \
+      --data "@-"
+{"id":4}
+```
+
+`{"id":4}`: **Ура**.
+
+**Прочитаем схемы:**
+
+```bash
+(.venv) yakafka@yakafka:~$ curl -s \
+    --request GET \
+    --url 'https://rc1a-87h612845mnjh8l3.mdb.yandexcloud.net:443/schemas' \
+    --user producer:*** \
+    --header 'Accept: application/vnd.schemaregistry.v1+json' \
+    --cacert /usr/local/share/ca-certificates/Yandex/YandexInternalRootCA.crt \
+| jq
+[
+  {
+    "id": 1,
+    "schema": "[{\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"sid\",\"type\":\"string\"}],\"name\":\"my_key\",\"type\":\"record\"}]",
+    "schemaType": "AVRO",
+    "subject": "demo-topic-key",
+    "version": 1
+  },
+  {
+    "id": 3,
+    "schema": "{\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"sid\",\"type\":\"string\"}],\"name\":\"my_key\",\"type\":\"record\"}",
+    "schemaType": "AVRO",
+    "subject": "demo-topic-key",
+    "version": 2
+  },
+  {
+    "id": 2,
+    "schema": "[{\"fields\":[{\"name\":\"name\",\"type\":\"string\"},{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"age\",\"type\":\"int\"}],\"name\":\"my_value\",\"type\":\"record\"}]",
+    "schemaType": "AVRO",
+    "subject": "demo-topic-value",
+    "version": 1
+  },
+  {
+    "id": 4,
+    "schema": "{\"fields\":[{\"name\":\"name\",\"type\":\"string\"},{\"name\":\"city\",\"type\":\"string\"},{\"name\":\"age\",\"type\":\"int\"}],\"name\":\"my_value\",\"type\":\"record\"}",
+    "schemaType": "AVRO",
+    "subject": "demo-topic-value",
+    "version": 2
+  }
+]
+
+```
+
+**3-я и 4-я схемы без массива**.
+
+**Три раза "Ура"**,
+
+осталось посмотреть, возрадуется ли `ConsumeKafka`.
+
+### <a name="nifi_success">II.13. Перезапускаем ConsumeKafka</a>
+
+Запускаем процессоры, и отправляем ещё сообщений сонсьюмером.
+
+```
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+```
+
+4 сообщения ушли, и по идее - уже по новой схеме.
+
+Смотрим в NiFi, и там всё **уже лучше**:
+
+![err3](./screenshots/err3.png)
+
+```
+17:52:38 UTC
+ERROR
+PutFile[id=e7d7e20f-019c-1000-3822-430493efece9]
+Penalizing FlowFile[filename=99968f11-2ec9-4877-884f-fc2a36d2afa0]
+and transferring to failure:
+java.nio.file.AccessDeniedException: /opt/nifi/nifi-current/data/output
+```
+
+Почему "уже лучше"? Потому что мы дошли до ошибки в `PutFile`, то есть `ConsumeKafka` отработал норм (наверное).
+
+Ошибка - ожидаемая... Дадим пользователю `nifi` права на запись на хостовой машине.
+
+Для демо-проекта "прокатит", думаю, выставить 777 на директорию в вольюме:
+
+```bash
+tesla@tesla:...$ ls -lah .
+...
+drwxr-xr-x  2 root  root  4.0K Mar 13 12:48 nifi_data
+...
+
+tesla@tesla:...$ sudo chmod -R 777 ./nifi_data
+tesla@tesla:...$ ls -lah .
+...
+drwxrwxrwx  2 root  root  4.0K Mar 13 12:48 nifi_data
+...
+```
+
+Перезапустим `NiFi Flow`.
+
+И отправим ещё 3 сообщения в топик воркером в облаке:
+
+```bash
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+```
+
+**И всё прекрасно:**
+
+```
+tesla@tesla:...$ ls -lah ./nifi_data/output
+...
+-rw-r--r-- 1 tesla tesla   44 Mar 13 21:10 2fcf5978-2193-4bef-ad7f-af58fa95cf1e
+-rw-r--r-- 1 tesla tesla   44 Mar 13 21:06 7c6ab17e-5ef8-409c-a7bf-0e3941a551e2
+
+tesla@tesla:...$ cat ./nifi_data/output/7c6ab17e-5ef8-409c-a7bf-0e3941a551e2
+{"name":"Alice","city":"Liverpool","age":22}
+
+tesla@tesla:...$ cat ./nifi_data/output/2fcf5978-2193-4bef-ad7f-af58fa95cf1e
+{"name":"Alice","city":"Liverpool","age":22}
+```
+
+**Кроме одного:**
+
+В топик я пишу по 2 сообщения - про Боба и про Элис, а в файлах вижу только про Элис.
+
+**Что нам советует наша любимая на сегодня ЛЛМ-ка:**
+
+Её объяснение (по первому пункту скорее всего криво выразилась, возможно не "все файлы", а "все файлы в одну секунду" или т.п.):
+
+```
+- По умолчанию все FlowFiles, которые выходят из Kafka, имеют одинаковое имя в атрибуте `filename` (обычно это просто UUID).
+- Когда два сообщения приходят одновременно, они оба пробуют записаться в один и тот же файл.
+- В настройках PutFile параметр Conflict Strategy стоит в `replace`, поэтому последний файл стирает предыдущий.
+```
+
+Её советы:
+
+- либо в `PutFile` изменить `Conflict Strategy` на `append` (не рекомендует, например потому, что сломается структура json в файле)
+- "правильный способ": Добавьте между `ConsumeKafka` и `PutFile` процессор `UpdateAttribute`
+  - `Attribute`: `filename`
+  - `Value`: `${filename}-${now():format('yyyyMMdd-HHmmssSSS')}.json`
+
+Добавим процессор `UpdateAttribute`: **так интереснее**.
+
+### <a name="nifi_UpdateAttribute">II.14. Processor: UpdateAttribute</a>
+
+- `filename`: `${filename}-${now():format('yyyyMMdd-HHmmssSSS')}.json`
+
+![UpdateAttribute1](./screenshots/UpdateAttribute1.png)
+
+![UpdateAttribute2](./screenshots/UpdateAttribute2.png)
+
+Далее протягиваем две связи, отмечаем у них `success`.
+
+`Terminate` выставляем у `PutFile` и `ConsumeKafka` как и раньше:
+
+- `ConsumeKafka`: `Terminate` для связи `parse failure`. (Это значит: когда NiFi не сможет прочитать сообщение по схеме Avro, он его просто удалит, а не заблокирует процессор).
+- `PutFile`: `Terminate` для обеих связей: `success` (файл успешно записан) и `failure` (ошибка записи, например, нет прав на папку).
+
+### <a name="nifi_jsonl">II.15. Запускаемся опять (JSONL)</a>
+
+![ready2](./screenshots/ready2.png)
+
+Запускаем Flow, а потом отправляем опять два сообщения в топик.
+
+```bash
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+(.venv) yakafka@yakafka:~$
+```
+
+И.... я всё равно вижу только файл со вторым сообщением: 94c2b8e7-be34-44ee-8154-b20a75f9c61b-20260313-190123766.json
+
+```
+tesla@tesla:...$ ls -lah ./nifi_data/output
+...
+-rw-r--r-- 1 tesla tesla   44 Mar 13 22:01 94c2b8e7-be34-44ee-8154-b20a75f9c61b-20260313-190123766.json
+-rw-r--r-- 1 tesla tesla   44 Mar 13 21:27 cd5201f4-f2b3-45fc-bde9-7927defe6873
+
+tesla@tesla:...$ cat ./nifi_data/output/94c2b8e7-be34-44ee-8154-b20a75f9c61b-20260313-190123766.json
+{"name":"Alice","city":"Liverpool","age":22}
+```
+
+Отправляю ещё сколько-то пар сообщений (`produce.py` у нас в облаке отправляет при каждом запуске два сообщения - про Боба и про Элис, каждый раз одинаковые `key` и `value`), и вижу такую картину:
+
+`Consumer` на облачной машине:
+
+```bash
+(.venv) yakafka@yakafka:~$ python consumer.py
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+^C
+Получен сигнал останова. Завершаем работу...
+(.venv) yakafka@yakafka:~$
+```
+
+Файлы на хостовой машине:
+
+```bash
+tesla@tesla:...$ ls -lah ./nifi_data/output
+total 28K
+-rw-r--r-- 1 tesla tesla  224 Mar 13 22:08 1916f0ba-c79d-44f3-bfe8-84a1282afbc1-20260313-190849167.json
+...
+-rw-r--r-- 1 tesla tesla   44 Mar 13 22:01 94c2b8e7-be34-44ee-8154-b20a75f9c61b-20260313-190123766.json
+...
+
+tesla@tesla:...$ cat ./nifi_data/output/1916f0ba-c79d-44f3-bfe8-84a1282afbc1-20260313-190849167.json
+{"name":"Alice","city":"Liverpool","age":22}
+{"name":"Alice","city":"Liverpool","age":22}
+{"name":"Alice","city":"Liverpool","age":22}
+{"name":"Alice","city":"Liverpool","age":22}
+{"name":"Alice","city":"Liverpool","age":22}
+```
+
+**Итого на данный момент:**
+- мы успешно поигрались с неймингом файлов - это хорошо];
+- мы видим, что json-файлы у нас формируются по принципу JSONL - и это нас устраивает.
+
+**Что нам не нравится:**
+- отсутствие Боба в наших файлах,
+- мы обрабатываем только `value`, хочется видеть и `key`.
+
+Что делаем далее:
+
+1. У `ConsumeKafka` поменяли `Auto Offset Reset` на `latest`
+
+2. Посмотрел на `Provenance` у `ConsumeKafka`: там у всех событий типа `RECEIVE` всегда одна и та же партиция (2):
+
+![partition2only](./screenshots/partition2only.png)
+
+Есть мнение, что пока что ещё NiFi "не добрался" до партиции с Бобом... Ну может и так (но мне так не кажется).
+
+Второе мнение - проблемы из-за того, что мы не обрабатываем ключ. Оно мне нравится больше.
+
+3. **Озаботимся получением `key` сообщений.**
+
+### <a name="nifi_key">II.16. ConsumeKafka: AvroReader для Ключа: Output Strategy Wrapper, Key Format Record, etc.</a>
+
+1. Для удобства удалим все принятые файлы в контейнере
+
+```bash
+tesla@tesla:...$ rm ./nifi_data/output/*
+tesla@tesla:...$ ls -lah ./nifi_data/output
+total 8.0K
+drwxr-xr-x 2 tesla tesla 4.0K Mar 14 08:56 .
+drwxrwxrwx 3 root  root  4.0K Mar 13 21:06 ..
+tesla@tesla:...$
+```
+
+2. В процессоре `ConsumeKafka` вносим изменения
+
+- `Output Strategy`: `Use Wrapper` (было `Use Contant as Value`)
+- `Group ID`: меняем на другой (`nifi-consumer-group-2`), чтобы читать топик с ноля (хотя он у нас уже пустой, по политике удаления)
+- `Auto Offset Reset`: `earliest`
+- `Record Reader` -> `AvroReader`
+  - убедились, что в значение поля `Schema Access Strategy` выбрана стратегия, которая позволяет определить схему по сообщению (`Schema Reference Reader`)
+- `Key Format`: `Record` (было `Byte Array`)
+- `Key Record Reader`: `AvroReader` (тот же наш сервис, что мы создавали для `Record Reader`)
+
+![ConsumeKafka_KeyReader](./screenshots/ConsumeKafka_KeyReader.png)
+
+3. Запустим `produser.py` в облаке допустим три раза
+
+(Перед этим не забываем запустить Кафка-кластер)
+
+```bash
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+
+(.venv) yakafka@yakafka:~$ python producer.py
+Message delivered to demo-topic [0]
+Message delivered to demo-topic [2]
+
+(.venv) yakafka@yakafka:~$ python consumer.py
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 1, 'sid': 'bob1'}, значение: {'name': 'Bob', 'city': 'Manchester', 'age': 33}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+Получен ключ: {'id': 2, 'sid': 'alice1'}, значение: {'name': 'Alice', 'city': 'Liverpool', 'age': 22}
+^C
+Получен сигнал останова. Завершаем работу...
+(.venv) yakafka@yakafka:~
+```
+
+4. Запускаем NiFi Flow
+
+![nifi_flow](./screenshots/nifi_flow.png)
+
+5. Читаем output-файлы в контейнере
+
+```bash
+tesla@tesla:...$ cd ./nifi_data/output
+
+tesla@tesla:...$ ls
+2496f081-4644-46e5-acd0-f7f2a07e963a-20260314-073635046.json
+86514fe5-d5ae-4f5e-8a63-b3ad0458ee66-20260314-073634863.json
+
+tesla@tesla:...$ cat 86514fe5-d5ae-4f5e-8a63-b3ad0458ee66-20260314-073634863.json
+{"metadata":{"topic":"demo-topic","partition":2,"offset":11,"timestamp":1773473701574},"headers":{},"key":{"id":2,"sid":"alice1"},"value":{"name":"Alice","city":"Liverpool","age":22}}
+{"metadata":{"topic":"demo-topic","partition":2,"offset":12,"timestamp":1773473703895},"headers":{},"key":{"id":2,"sid":"alice1"},"value":{"name":"Alice","city":"Liverpool","age":22}}
+{"metadata":{"topic":"demo-topic","partition":2,"offset":13,"timestamp":1773473706506},"headers":{},"key":{"id":2,"sid":"alice1"},"value":{"name":"Alice","city":"Liverpool","age":22}}
+
+tesla@tesla:...$ cat 2496f081-4644-46e5-acd0-f7f2a07e963a-20260314-073635046.json
+{"metadata":{"topic":"demo-topic","partition":0,"offset":14,"timestamp":1773473701428},"headers":{},"key":{"id":1,"sid":"bob1"},"value":{"name":"Bob","city":"Manchester","age":33}}
+{"metadata":{"topic":"demo-topic","partition":0,"offset":15,"timestamp":1773473703852},"headers":{},"key":{"id":1,"sid":"bob1"},"value":{"name":"Bob","city":"Manchester","age":33}}
+{"metadata":{"topic":"demo-topic","partition":0,"offset":16,"timestamp":1773473706467},"headers":{},"key":{"id":1,"sid":"bob1"},"value":{"name":"Bob","city":"Manchester","age":33}}
+```
+
+**УРА**
+
+### <a name="nifi_summary">II.17. Итого</a>
+
+- Мы в NiFi 2.8
+- читаем топик Кафки из managed Кафка-кластера в облаке Яндекса,
+- закрытого SSL/SASL,
+- используя Avro-схемы с версионностью
+- из Schema Registry в том же облаке,
+- и пишем сообщения в jsonl-файлы,
+- включая ключи
+- и метаданные.
+
+Для организации такого NiFi Flow нам понадобилось **3 процессора и 6 сервисов**.
+
+**Сервисы:**
+
+- `AvroReader 2.8.0`
+- `ConfluentEncodedSchemaReferenceReader 2.8.0`
+- `ConfluentSchemaRegistry 2.8.0`
+- `JsonRecordSetWriter 2.8.0`
+- `Kafka3ConnectionService 2.8.0`
+- `StandardRestrictedSSLContextService 2.8.0`
+
+**Процессоры:**
+
+- `ConsumeKafka 2.8.0`
+- `UpdateAttribute 2.8.0`
+- `PutFile 2.8.0`
+
+**Flow Definition:**
+
+см. [NiFi_Flow.json](./NiFi_Flow.json)
